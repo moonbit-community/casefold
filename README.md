@@ -6,6 +6,6 @@ Unicode CaseFold library for MoonBit
 
 ```
 curl -O http://www.unicode.org/Public/UNIDATA/CaseFolding.txt
-node scripts/mapgen.mjs
+moon run scripts/mapgen.mbtx
 moon fmt
 ```

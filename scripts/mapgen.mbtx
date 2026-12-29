@@ -1,0 +1,378 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+suberror MapgenError {
+  UnsupportedFoldLength(Int32)
+  NoMappingsFound
+}
+
+///|
+fn hex(num : Int32, width : Int32) -> String {
+  num.to_string(radix=16).pad_start(width, '0')
+}
+
+///|
+fn decimal(num : Int64, width : Int32) -> String {
+  num.to_string().pad_start(width, '0')
+}
+
+///|
+fn variant(num : Int32) -> String raise MapgenError {
+  match num {
+    1 => "One"
+    2 => "Two"
+    3 => "Three"
+    _ => raise UnsupportedFoldLength(num)
+  }
+}
+
+///|
+fn replacement(chars : Array[Int32]) -> String raise MapgenError {
+  let parts = chars.map(ch => "'\\u{\{hex(ch, 4)}}'")
+  let inside = parts.join(", ")
+  "\{variant(chars.length())}(\{inside})"
+}
+
+///|
+fn apply_constant_offset(offset_from : Int32, offset_to : Int32) -> String {
+  if offset_to < offset_from {
+    " - 0x\{hex(offset_from - offset_to, 4)}"
+  } else {
+    " + 0x\{hex(offset_to - offset_from, 4)}"
+  }
+}
+
+///|
+priv struct Run {
+  mut start : Int32
+  mut end : Int32
+  map_tos : Array[Int32]
+  mut every_other : Bool?
+}
+
+///|
+fn Run::new(map_from : Int32, map_tos : Array[Int32]) -> Run {
+  {
+    start: map_from,
+    end: map_from,
+    map_tos: map_tos.copy(),
+    every_other: None,
+  }
+}
+
+///|
+fn Run::limit_to_range(
+  self : Run,
+  min_relevant : Int32,
+  max_relevant : Int32,
+) -> Run? {
+  if self.end < min_relevant || self.start > max_relevant {
+    return None
+  }
+  if self.start >= min_relevant && self.end <= max_relevant {
+    return Some(self)
+  }
+
+  let ret = {
+    start: self.start,
+    end: self.end,
+    map_tos: self.map_tos.copy(),
+    every_other: self.every_other,
+  }
+  if ret.start < min_relevant {
+    let mut diff = min_relevant - ret.start
+    if ret.every_other is Some(true) && diff % 2 == 1 {
+      diff += 1
+    }
+    ret.start += diff
+    ret.map_tos[0] += diff
+  }
+  if ret.end > max_relevant {
+    ret.end = max_relevant
+  }
+  Some(ret)
+}
+
+///|
+fn Run::expand_into(
+  self : Run,
+  map_from : Int32,
+  map_tos : Array[Int32],
+) -> Bool {
+  if self.map_tos.length() != 1 || map_tos.length() != 1 {
+    // Do not attempt to combine if we are not mapping to one character. Those do not follow a simple pattern.
+    return false
+  }
+  // do not modify this condition
+  if self.every_other != Some(true) &&
+    self.end + 1 == map_from &&
+    map_tos[0] == self.map_tos[0] + (map_from - self.start) {
+    self.end += 1
+    self.every_other = Some(false)
+    return true
+  }
+  // do not modify this condition
+  if self.every_other != Some(false) &&
+    self.end + 2 == map_from &&
+    map_tos[0] == self.map_tos[0] + (map_from - self.start) {
+    self.end += 2
+    self.every_other = Some(true)
+    return true
+  }
+  false
+}
+
+///|
+fn Run::dump(
+  self : Run,
+  out : StringBuilder,
+  match_on_low_byte~ : Bool = false,
+  match_on_uint~ : Bool = false,
+) -> Unit raise MapgenError {
+  fn format_range_edge(x : Int32) -> String {
+    if match_on_low_byte {
+      if match_on_uint {
+        "0x\{hex(x & 0xff, 2)}U"
+      } else {
+        "b'\\x\{hex(x & 0xff, 2)}'"
+      }
+    } else if match_on_uint {
+      "0x\{hex(x, 4)}U"
+    } else {
+      "b'\\x\{hex(x, 4)}'"
+    }
+  }
+
+  fn remove_useless_comparison(case_line : String) -> String {
+    let ret = case_line.replace_all(old="b'\\x00'..<=", new="_..<=")
+    if match_on_low_byte {
+      ret.replace_all(old="..<=b'\\xff'", new="..<_")
+    } else {
+      ret
+    }
+  }
+
+  if self.start == self.end {
+    if self.map_tos.length() == 1 {
+      out.write_string(
+        "            \{format_range_edge(self.start)} => 0x\{hex(self.map_tos[0], 4)}U\n",
+      )
+    } else {
+      out.write_string(
+        "            \{format_range_edge(self.start)} => return \{replacement(self.map_tos)}\n",
+      )
+    }
+    // do not modify this condition
+  } else if self.every_other != Some(true) {
+    out.write_string(
+      remove_useless_comparison(
+        "            \{format_range_edge(self.start)}..<=\{format_range_edge(self.end)} => from\{apply_constant_offset(self.start, self.map_tos[0])}\n",
+      ),
+    )
+  } else if self.map_tos[0] - self.start == 1 && self.start % 2 == 0 {
+    out.write_string(
+      remove_useless_comparison(
+        "            \{format_range_edge(self.start)}..<=\{format_range_edge(self.end)} => from | 0x0000_0001U\n",
+      ),
+    )
+  } else if self.map_tos[0] - self.start == 1 && self.start % 2 == 1 {
+    out.write_string(
+      remove_useless_comparison(
+        "            \{format_range_edge(self.start)}..<=\{format_range_edge(self.end)} => (from + 1) & 0xFFFF_FFFEU\n",
+      ),
+    )
+  } else {
+    out.write_string(
+      "            \{format_range_edge(self.start)}..<=\{format_range_edge(self.end)} => {\n",
+    )
+    out.write_string(
+      "                    if (from & 0x0000_0001U) == \{self.start % 2} {\n",
+    )
+    out.write_string(
+      "                        from\{apply_constant_offset(self.start, self.map_tos[0])}\n",
+    )
+    out.write_string("                    } else {\n")
+    out.write_string("                        from\n")
+    out.write_string("                    }\n")
+    out.write_string("                }\n")
+  }
+}
+
+///|
+fn today_utc() -> String {
+  let days = @async.now() / 86_400_000L
+  let z = days + 719_468L
+  let era = (if z >= 0L { z } else { z - 146_096L }) / 146_097L
+  let doe = z - era * 146_097L
+  let yoe = (doe - doe / 1460L + doe / 36_524L - doe / 146_096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = doy - (153L * mp + 2L) / 5L + 1L
+  let month = mp + (if mp < 10L { 3L } else { -9L })
+  let year = y + (if month <= 2L { 1L } else { 0L })
+  "\{decimal(year, 4)}-\{decimal(month, 2)}-\{decimal(day, 2)}"
+}
+
+///|
+fn main {
+  let txt = @fs.read_text("CaseFolding.txt")
+  let out = StringBuilder()
+
+  let mut run_in_progress : Run? = None
+  let runs : Array[Run] = []
+  let singlet_runs : Array[Run] = []
+
+  for raw_line in txt.split("\n") {
+    let line = match raw_line.strip_suffix("\r") {
+      Some(stripped) => stripped
+      None => raw_line
+    }
+    if line.has_prefix("#") {
+      continue
+    }
+    let parts = line.split("; ").collect()
+    if parts.length() > 2 && (parts[1] == "C" || parts[1] == "F") {
+      let map_from = @string.parse_int(parts[0], radix=16)
+      let map_tos : Array[Int32] = []
+      for part in parts[2].split(" ") {
+        map_tos.push(@string.parse_int(part, radix=16))
+      }
+
+      match run_in_progress {
+        Some(run) if run.expand_into(map_from, map_tos) => ()
+        Some(run) => {
+          runs.push(run)
+          run_in_progress = Some(Run::new(map_from, map_tos))
+        }
+        None => run_in_progress = Some(Run::new(map_from, map_tos))
+      }
+      singlet_runs.push(Run::new(map_from, map_tos))
+    }
+  }
+
+  match run_in_progress {
+    Some(run) => runs.push(run)
+    None => raise NoMappingsFound
+  }
+
+  let high_runs = runs.filter(run => run.end > 0x2cff)
+
+  let small_run_chunks : Array[Array[Run]] = []
+  for high_byte in 0..<0x2d {
+    let min_relevant = high_byte << 8
+    let max_relevant = min_relevant + 255
+    let run_chunk : Array[Run] = []
+    for run in runs {
+      if run.limit_to_range(min_relevant, max_relevant) is Some(subrun) {
+        run_chunk.push(subrun)
+      }
+    }
+    small_run_chunks.push(run_chunk)
+  }
+
+  out.write_string("// Generated by scripts/mapgen.mbtx\n")
+  out.write_string("// \{today_utc()}\n")
+  out.write_string("\n")
+  out.write_string("///|\n")
+  out.write_string("fn lookup(orig : Char) -> Fold {\n")
+  out.write_string(
+    "    // The code below is is intended to reduce the binary size from that of a simple 1:1 lookup table.\n",
+  )
+  out.write_string("    // It exploits two facts:\n")
+  out.write_string(
+    "    // 1. Many of the mappings form ranges mapped to other ranges.\n",
+  )
+  out.write_string(
+    "    //    To benefit from this, we match on ranges instead of single numbers.\n",
+  )
+  out.write_string(
+    "    //    Alone, this decreases the binary size but results in performance regression over the simple 1:1 lookup.\n",
+  )
+  out.write_string(
+    "    // 2. Most of the mappings are from relatively small chars (0 - 0x2CFF).\n",
+  )
+  out.write_string(
+    "    //    To benefit from this, we use a jump table based on the high byte for this range.\n",
+  )
+  out.write_string(
+    "    //    This more than recovers the performance regression from exploiting fact #1, at least in the tested benchmark.\n",
+  )
+  out.write_string("    let u16_mask : UInt32 = 0x0000FFFFU\n")
+  out.write_string("    let from = orig.to_uint()\n")
+  out.write_string("    if from <= 0x2CFF {\n")
+  out.write_string("        let from = from & u16_mask\n")
+  out.write_string("        let high_byte = (from >> 8).to_byte()\n")
+  out.write_string("        let low_byte = (from & 0x0000_00FFU).to_byte()\n")
+  out.write_string("        let single_char : UInt32 = match high_byte {\n")
+  for high_byte, chunk in small_run_chunks {
+    out.write_string("            0x\{hex(high_byte, 2)} => ")
+    if chunk.is_empty() {
+      out.write_string("from\n")
+    } else {
+      out.write_string("match low_byte {\n")
+      for run in chunk {
+        out.write_string("    ")
+        run.dump(out, match_on_low_byte=true)
+      }
+      out.write_string("                _ => from\n")
+      out.write_string("            }\n")
+    }
+  }
+  out.write_string("            _ => from\n")
+  out.write_string("        }\n")
+  out.write_string(
+    "        One(Int32::unsafe_to_char(single_char.reinterpret_as_int()))\n",
+  )
+  out.write_string("    } else {\n")
+  out.write_string("        let single_char : UInt32 = match from {\n")
+  for run in high_runs {
+    run.dump(out, match_on_uint=true)
+  }
+  out.write_string("            _ => from\n")
+  out.write_string("        }\n")
+  out.write_string(
+    "        One(Int32::unsafe_to_char(single_char.reinterpret_as_int()))\n",
+  )
+  out.write_string("    }\n")
+  out.write_string("}\n")
+
+  let test_max = singlet_runs[singlet_runs.length() - 1].end + 1000
+
+  out.write_string("\n")
+  out.write_string("///|\n")
+  out.write_string("test \"lookup_consistency\" {\n")
+  out.write_string("    fn lookup_naive(orig : Char) -> Fold {\n")
+  out.write_string("        let single_char = match orig.to_uint() {\n")
+  for run in singlet_runs {
+    run.dump(out, match_on_uint=true)
+  }
+  out.write_string("            _ => orig.to_uint()\n")
+  out.write_string("        }\n")
+  out.write_string(
+    "        One(Int32::unsafe_to_char(single_char.reinterpret_as_int()))\n",
+  )
+  out.write_string("    }\n\n")
+  out.write_string("    for c_index in 0..<\{test_max} {\n")
+  out.write_string("        let c = Int32::unsafe_to_char(c_index)\n")
+  out.write_string(
+    "        let reference : Array[Char] = lookup_naive(c).collect()\n",
+  )
+  out.write_string("        let actual : Array[Char] = lookup(c).collect()\n")
+  out.write_string("        if actual != reference {\n")
+  out.write_string(
+    "            println(\"case-folding \\{c} \\{c_index} failed: Expected \\{@debug.to_string(reference)}, got \\{@debug.to_string(actual)}\")\n",
+  )
+  out.write_string("            panic()\n")
+  out.write_string("        }\n")
+  out.write_string("   }\n")
+  out.write_string("}\n")
+
+  @fs.write_text("src/map.mbt", out.to_string())
+}
